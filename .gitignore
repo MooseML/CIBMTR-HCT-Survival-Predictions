@@ -16,3 +16,14 @@ __pycache__/
 
 # VS Code settings
 .vscode/
+
+# Training artifacts
+catboost_info/
+results/oof/
+
+# Generated submissions
+/submission.csv
+notebooks/submission.csv
+
+# Competition data (the rules prohibit redistributing it)
+/data/

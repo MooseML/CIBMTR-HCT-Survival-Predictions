@@ -21,7 +21,6 @@ class CFG:
     # general configs:
     color = '#117A65'
     batch_size = 32768 # large batch size for better CPU utilization w CoxResNet
-    early_stop = 300
     penalizer = 0.01
     n_splits = 5 # CV splits
 
