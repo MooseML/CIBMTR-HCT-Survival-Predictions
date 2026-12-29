@@ -1,18 +1,29 @@
-import pandas as pd
-import numpy as np
 import pickle
-from sklearn.preprocessing import StandardScaler, OrdinalEncoder, OneHotEncoder
-from torch.utils.data import DataLoader
 from pathlib import Path
-from src.config import CFG
+
+import numpy as np
+import pandas as pd
+from sklearn.preprocessing import OneHotEncoder, OrdinalEncoder, StandardScaler
+
+# never model inputs: the identifier and the two label columns
+NON_FEATURES = ['ID', 'efs', 'efs_time']
+
 
 class FE:
+    """
+    Feature engineering with a fit/transform split.
+
+    CV fits one FE per fold on that fold's training rows and keeps it with the fold's model, so
+    validation and test rows go through the same transform. feature_engineering_pipeline() is the
+    full-data fit whose artifacts are saved in transformer_directory; CV never reads those.
+    """
+
+    ENCODER_FILES = {'tree': 'ordinal_encoder.pkl', 'coxresnet': 'onehot_encoder.pkl'}
+
     def __init__(self, batch_size=32768, transformer_directory="transformers/"):
         self.batch_size = batch_size
-        self.scaler = StandardScaler()
         self.transformer_directory = Path(transformer_directory)
-        self.transformer_directory.mkdir(parents=True, exist_ok=True)
-        
+
     def add_derived_features(self, df):
         df['age_karnofsky'] = df['age_at_hct'] * df['karnofsky_score']
         df['donor_recipient_age_diff'] = abs(df['donor_age'] - df['age_at_hct'])
@@ -20,127 +31,87 @@ class FE:
         df['donor_age_comorbidity'] = df['donor_age'] * df['comorbidity_score']
         return df
 
-    def prepare_targets(self, df, model_type="tree", train=True):
-        if train:
-            # log transform of survival time
-            df['log_efs_time'] = np.log1p(df['efs_time'])
+    def _numeric(self, df):
+        return df[self.num_cols].fillna(self.medians).astype(np.float32)
 
-            # ranked survival time
-            df['ranked_efs_time'] = df.groupby('efs')['efs_time'].rank(pct=True, method="first")
+    def _categorical(self, df):
+        return df[self.feature_cat].fillna('Unknown').astype(str)
 
-            # Kaplan-Meier survival probability (normalized)
-            df['km_survival_prob'] = 1 - (df['efs_time'] / df['efs_time'].max())
+    def fit(self, df, model_type='tree'):
+        """Learn medians, categories and (CoxResNet) scaling from these rows only"""
+        if model_type not in self.ENCODER_FILES:
+            raise ValueError(f"unknown model_type: {model_type}")
+        self.model_type = model_type
+        # race_group is a feature for the trees; CoxResNet has never used it as one
+        excluded = NON_FEATURES + (['race_group'] if model_type == 'coxresnet' else [])
+        self.columns = [col for col in df.columns if col not in excluded]
+        self.feature_cat = [col for col in self.columns if not pd.api.types.is_numeric_dtype(df[col])]
+        self.num_cols = [col for col in self.columns if col not in self.feature_cat]
+        self.medians = df[self.num_cols].median()
 
-            # Nelson-Aalen cumulative hazard w/ 
-            df['na_cum_hazard'] = -np.exp(-(df['efs_time'] / df['efs_time'].max()))
-            df['neg_exp_na_cum_hazard'] = np.exp(-df['na_cum_hazard'])
+        if model_type == 'tree':
+            self.encoder = OrdinalEncoder(handle_unknown="use_encoded_value", unknown_value=-1)
+        else:
+            self.encoder = OneHotEncoder(sparse_output=False, handle_unknown="ignore")
+            self.scaler = StandardScaler().fit(self._numeric(df))
+        self.encoder.fit(self._categorical(df))
+        return self
 
-        # normalized target w noise to avoid issues in tree models
-        df['target_norm'] = np.where(df.get('efs', 0) == 1, df.get('log_efs_time', 0), 1.35)
-        df['target_norm'] += np.random.normal(0, 1e-6, size=len(df))
+    def transform(self, df):
+        """Apply the fitted transforms. Never looks at statistics of df itself."""
+        missing = [col for col in self.columns if col not in df.columns]
+        if missing:
+            raise ValueError(f"input is missing features the model was trained on: {missing}")
 
-        return df
+        num, cat = self._numeric(df), self._categorical(df)
+        if self.model_type == 'tree':
+            X = num.copy()
+            codes = self.encoder.transform(cat).astype(int)
+            for i, col in enumerate(self.feature_cat):
+                # fixed category list, so a code means the same thing in every frame;
+                # a category unseen in fit (-1) becomes missing
+                X[col] = pd.Categorical(codes[:, i], categories=range(len(self.encoder.categories_[i])))
+            return X[self.columns]
 
+        # the one-hot columns replace the raw categoricals
+        X = pd.DataFrame(self.scaler.transform(num), columns=self.num_cols, index=df.index)
+        onehot = pd.DataFrame(self.encoder.transform(cat), index=df.index,
+                              columns=self.encoder.get_feature_names_out(self.feature_cat))
+        return pd.concat([X, onehot], axis=1).astype(np.float32)
+
+    def _save(self):
+        self.transformer_directory.mkdir(parents=True, exist_ok=True)
+        artifacts = {self.ENCODER_FILES[self.model_type]: self.encoder,
+                     f'columns_{self.model_type}.pkl': {'columns': self.columns, 'feature_cat': self.feature_cat,
+                                                        'num_cols': self.num_cols, 'medians': self.medians}}
+        if self.model_type == 'coxresnet':
+            artifacts['scaler.pkl'] = self.scaler
+        for name, obj in artifacts.items():
+            with open(self.transformer_directory / name, "wb") as f:
+                pickle.dump(obj, f)
+
+    def _load(self, model_type):
+        def read(name):
+            with open(self.transformer_directory / name, "rb") as f:
+                return pickle.load(f)
+
+        self.model_type = model_type
+        self.encoder = read(self.ENCODER_FILES[model_type])
+        for key, value in read(f'columns_{model_type}.pkl').items():
+            setattr(self, key, value)
+        if model_type == 'coxresnet':
+            self.scaler = read('scaler.pkl')
 
     def feature_engineering_pipeline(self, data, model_type='tree', train=True):
-        if isinstance(data, str):
-            df = pd.read_csv(data)
+        """
+        Full-data version: train=True fits on every row and saves the artifacts, train=False loads them.
+        For exploration, or for a model refitted on all rows. Not for cross-validation.
+        """
+        df = pd.read_csv(data) if isinstance(data, str) else data.copy()
+        if train:
+            self.fit(df, model_type)
+            self._save()
         else:
-            df = data.copy()
-
-        num_cols = [
-            'hla_high_res_8', 'hla_low_res_8', 'hla_high_res_6', 'hla_low_res_6',
-            'hla_high_res_10', 'hla_low_res_10', 'hla_match_dqb1_high',
-            'hla_match_dqb1_low', 'hla_match_drb1_high', 'hla_match_drb1_low',
-            'hla_nmdp_6', 'year_hct', 'hla_match_a_high', 'hla_match_a_low',
-            'hla_match_b_high', 'hla_match_b_low', 'hla_match_c_high',
-            'hla_match_c_low', 'donor_age', 'age_at_hct', 'comorbidity_score',
-            'karnofsky_score', 'efs', 'efs_time'
-        ]
-        
-        feature_cat = set(df.select_dtypes(include=['object', 'category', 'string']).columns)
-
-        for col in df.columns:
-            if col in num_cols:
-                df[col] = df[col].fillna(df[col].median()).astype(np.float32)  
-            elif col in feature_cat:
-                df[col] = df[col].fillna('Unknown').astype(str)
-
-        if 'ID' in df.columns:
-            df['ID'] = df['ID'].astype(np.int32)
-
-        # df = self.add_derived_features(df)
-
-        # process targets before encoding to avoid feature misalignment
-        df = self.prepare_targets(df, model_type, train)
-
-        # categorical encoding
-        feature_cat = df.select_dtypes(include=['object', 'string']).columns.tolist()
-        if model_type == "tree":
-            encoder = OrdinalEncoder(handle_unknown="use_encoded_value", unknown_value=-1)
-            if train:
-                df[feature_cat] = encoder.fit_transform(df[feature_cat]).astype(int)
-                with open(self.transformer_directory / "ordinal_encoder.pkl", "wb") as f:
-                    pickle.dump(encoder, f)
-            else:
-                with open(self.transformer_directory / "ordinal_encoder.pkl", "rb") as f:
-                    encoder = pickle.load(f)
-                df[feature_cat] = encoder.transform(df[feature_cat]).astype(int)
-
-            # convert categorical features back to category dtype for LightGBM
-            for col in feature_cat:
-                df[col] = df[col].astype("category")  
-
-        elif model_type == "coxresnet":
-            if 'race_group' in feature_cat:
-                feature_cat.remove('race_group')
-            encoder = OneHotEncoder(sparse_output=False, handle_unknown="ignore")
-            if train:
-                encoded = encoder.fit_transform(df[feature_cat])
-                with open(self.transformer_directory / "onehot_encoder.pkl", "wb") as f:
-                    pickle.dump(encoder, f)
-            else:
-                with open(self.transformer_directory / "onehot_encoder.pkl", "rb") as f:
-                    encoder = pickle.load(f)
-                encoded = encoder.transform(df[feature_cat])
-
-            encoded_cols = encoder.get_feature_names_out(feature_cat)
-            encoded_df = pd.DataFrame(encoded, columns=encoded_cols, index=df.index)
-            # df = df.drop(columns=feature_cat)
-            df = pd.concat([df, encoded_df], axis=1)
-            # convert og categorical columns to integer 
-            for col in feature_cat:
-                df[col] = df[col].astype('category').cat.codes
-            
-            if 'race_group' in df.columns:
-                df['race_group'] = df['race_group'].astype('category').cat.codes # convert to numeric
-
-        # normalize 
-        if model_type == "coxresnet":
-            num_cols_cox = [
-            'hla_high_res_8', 'hla_low_res_8', 'hla_high_res_6', 'hla_low_res_6',
-            'hla_high_res_10', 'hla_low_res_10', 'hla_match_dqb1_high',
-            'hla_match_dqb1_low', 'hla_match_drb1_high', 'hla_match_drb1_low',
-            'hla_nmdp_6', 'year_hct', 'hla_match_a_high', 'hla_match_a_low',
-            'hla_match_b_high', 'hla_match_b_low', 'hla_match_c_high',
-            'hla_match_c_low', 'donor_age', 'age_at_hct', 'comorbidity_score',
-            'karnofsky_score', 'efs', 'efs_time'
-        ]
-       
-            num_cols_cox = [col for col in num_cols_cox if col not in ('efs', 'efs_time', 'ID', 'race_group', 'km_survival_prob', 'log_efs_time', 'na_cum_hazard', 'neg_exp_na_cum_hazard', 'ranked_efs_time')]
-
-            scaler_path = self.transformer_directory / "scaler.pkl"
-            if train:
-                df[num_cols_cox] = self.scaler.fit_transform(df[num_cols_cox])
-                with open(scaler_path, "wb") as f:
-                    pickle.dump(self.scaler, f)
-            else:
-                with open(scaler_path, "rb") as f:
-                    self.scaler = pickle.load(f)
-                df[num_cols_cox] = self.scaler.transform(df[num_cols_cox])
-        
-        # final dataframe ready
-        output_dict = {'X': df.drop(columns=['efs', 'efs_time'], errors='ignore'), 'efs': df.get('efs'), 'efs_time': df.get('efs_time'), 'ID': df['ID'], 'race_group': df['race_group'], 'feature_cat': feature_cat}
-
-        return output_dict
-
+            self._load(model_type)
+        return {'X': self.transform(df), 'efs': df.get('efs'), 'efs_time': df.get('efs_time'), 'ID': df['ID'],
+                'race_group': df['race_group'], 'feature_cat': self.feature_cat}

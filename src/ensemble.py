@@ -154,7 +154,6 @@ def ensemble_objective(trial, oof_preds_tree, oof_preds_cox, train_data):
 
 def optimize_merge_params(oof_preds_tree, oof_preds_cox, test_preds_tree, test_preds_cox, train_data, subm_path=CFG.subm_path, output_name="submission.csv", n_trials=1000):
     """Runs Optuna for the weighting scheme, merges test preds w/ best params, and writes out final submission"""
-    import optuna
     study = optuna.create_study(direction='minimize')
     study.optimize(lambda trial: ensemble_objective(trial, oof_preds_tree, oof_preds_cox, train_data), n_trials=n_trials)
 
